@@ -1,9 +1,17 @@
 import re
 from pathlib import Path
 
-import joblib
+import numpy as np
 import pandas as pd
 import streamlit as st
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+from sklearn.tree import DecisionTreeClassifier
 
 st.set_page_config(
     page_title="Loan Approval Prediction",
@@ -213,28 +221,72 @@ div[data-baseweb="input"]:focus-within {border-color: var(--accent) !important; 
 )
 
 # ---------------------------------------------------------------- Model
-MODEL_PATH = Path(__file__).resolve().parent / "dt_model.joblib"
-REQUIRED_KEYS = {"model", "features", "accuracy", "cv_accuracy", "min", "max",
-                 "median", "ratio_range", "loan_terms"}
+DATA_PATH = Path(__file__).resolve().parent / "loan_approval_dataset.csv"
 
 
-@st.cache_resource
-def load_model(modified_time):
-    # modified_time makes the app reload the model after the notebook is re-run
-    return joblib.load(MODEL_PATH)
+@st.cache_resource(show_spinner="Training the models...")
+def train(modified_time):
+    # Same steps as the notebook. The models are trained here, so the app
+    # never depends on a saved model file or on a scikit-learn version
+    data = pd.read_csv(DATA_PATH)
+    data.columns = data.columns.str.strip()
+    for col in ["education", "self_employed", "loan_status"]:
+        data[col] = data[col].str.strip()
+    data["education"] = data["education"].map({"Graduate": 1, "Not Graduate": 0})
+    data["self_employed"] = data["self_employed"].map({"Yes": 1, "No": 0})
+    data["loan_status"] = data["loan_status"].map({"Approved": 1, "Rejected": 0})
+
+    data.loc[data["residential_assets_value"] < 0, "residential_assets_value"] = np.nan
+    data["residential_assets_value"] = data["residential_assets_value"].fillna(
+        data["residential_assets_value"].median())
+    data = data.drop(columns=["loan_id"])
+
+    x = data.drop("loan_status", axis=1)
+    y = data["loan_status"]
+    x_train, x_test, y_train, y_test = train_test_split(
+        x, y, test_size=0.2, random_state=42, stratify=y)
+
+    scaler = StandardScaler()
+    x_train_scaled = scaler.fit_transform(x_train)
+    x_test_scaled = scaler.transform(x_test)
+
+    dt_model = DecisionTreeClassifier(random_state=42).fit(x_train, y_train)
+    rf_model = RandomForestClassifier(n_estimators=40, random_state=42).fit(x_train, y_train)
+    knn_model = KNeighborsClassifier(n_neighbors=5).fit(x_train_scaled, y_train)
+    lr_model = LogisticRegression(random_state=42).fit(x_train_scaled, y_train)
+    svc_model = SVC(kernel="rbf", random_state=42).fit(x_train_scaled, y_train)
+
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    cv_scores = cross_val_score(DecisionTreeClassifier(random_state=42),
+                                x_train, y_train, cv=cv, scoring="accuracy")
+    ratio = x["loan_amount"] / x["income_annum"]
+    scores = {
+        "Decision Tree": accuracy_score(y_test, dt_model.predict(x_test)),
+        "Random Forest": accuracy_score(y_test, rf_model.predict(x_test)),
+        "KNN": accuracy_score(y_test, knn_model.predict(x_test_scaled)),
+        "Logistic Regression": accuracy_score(y_test, lr_model.predict(x_test_scaled)),
+        "SVC": accuracy_score(y_test, svc_model.predict(x_test_scaled)),
+    }
+    return {
+        "model": dt_model,
+        "features": list(x.columns),
+        "accuracy": scores["Decision Tree"],
+        "cv_accuracy": float(cv_scores.mean()),
+        "min": {c: int(x[c].min()) for c in x.columns},
+        "max": {c: int(x[c].max()) for c in x.columns},
+        "median": {c: int(x[c].median()) for c in x.columns},
+        "ratio_range": [float(ratio.min()), float(ratio.max())],
+        "loan_terms": sorted(int(t) for t in x["loan_term"].unique()),
+        "model_scores": scores,
+    }
 
 
 try:
-    modified_time = MODEL_PATH.stat().st_mtime
-    saved = load_model(modified_time)
-    missing = REQUIRED_KEYS - set(saved)
-    if missing:
-        raise ValueError("the model file is missing: " + ", ".join(sorted(missing)))
-    if list(saved["model"].feature_names_in_) != list(saved["features"]):
-        raise ValueError("the saved features do not match the model")
+    modified_time = DATA_PATH.stat().st_mtime
+    saved = train(modified_time)
 except Exception as error:
-    st.error(f"Could not load the model ({error}). "
-             "Run all cells in the notebook to create dt_model.joblib.")
+    st.error(f"Could not train the model ({error}). "
+             "Make sure loan_approval_dataset.csv is next to app.py.")
     st.stop()
 
 PRETTY = {
@@ -401,8 +453,6 @@ def models():
         <div class="mgrid">{cards}</div>
         """
     )
-    if "model_scores" not in saved:
-        st.info("Re-run the save cell in the notebook to show all five models here.")
 
 
 def insights():
